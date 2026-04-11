@@ -9,7 +9,7 @@ import os
 import threading
 
 app = Flask(__name__)
-app.secret_key = os.getenv("SECRET_KEY", "secret123")
+app.secret_key = "secret123"
 
 # ================= CONFIG =================
 ACCOUNT_ID = os.getenv("ACCOUNT_ID")
@@ -17,6 +17,16 @@ DB_ID = os.getenv("DB_ID")
 API_TOKEN = os.getenv("API_TOKEN")
 
 session = requests.Session()
+
+# ================= GLOBAL =================
+camera_active = False
+cap = None
+
+latest_frame = None
+processed_frame = None
+
+attendance_buffer = []
+marked_today = set()
 
 # ================= DB =================
 def run_query(sql, params=None):
@@ -32,78 +42,38 @@ def run_query(sql, params=None):
         payload["params"] = params
 
     try:
-        res = session.post(url, headers=headers, json=payload, timeout=10)
+        res = session.post(url, headers=headers, json=payload, timeout=5)
         return res.json()
     except:
         return {"success": False}
 
+def extract(res):
+    try:
+        return res["result"][0]["results"]
+    except:
+        return []
+
 # ================= LOAD EMBEDDINGS =================
 def load_embeddings():
     res = run_query("SELECT * FROM embeddings")
+    rows = extract(res)
 
-    if not res.get("success"):
-        return [], [], []
-
-    rows = res["result"][0].get("results", [])
-
-    db_embeddings, db_ids, db_names = [], [], []
+    db_emb, db_ids, db_names = [], [], []
 
     for r in rows:
-        emb = np.array(json.loads(r["embedding"]))
-        emb = emb / np.linalg.norm(emb)
+        try:
+            emb = np.array(json.loads(r["embedding"]))
+            emb = emb / np.linalg.norm(emb)
 
-        db_embeddings.append(emb)
-        db_ids.append(r["student_id"])
-        db_names.append(r["student_name"])
+            db_emb.append(emb)
+            db_ids.append(r["student_id"])
+            db_names.append(r["student_name"])
+        except:
+            continue
 
-    return db_embeddings, db_ids, db_names
+    return db_emb, db_ids, db_names
 
 DB_EMB, DB_IDS, DB_NAMES = load_embeddings()
-
-# ================= VIDEO =================
-
-video_path=r"C:\Users\Jeet Thakkar\Downloads\demo.mp4"
-
-cap = cv2.VideoCapture(video_path)
-
-latest_frame = None
-processed_frame = None
-
-# ================= DETECTOR =================
-face_cascade = cv2.CascadeClassifier(
-    cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
-)
-
-# ================= ATTENDANCE =================
-attendance_buffer = []
-marked_today = set()
-
-def flush_attendance():
-    while True:
-        if attendance_buffer:
-            batch = attendance_buffer.copy()
-            attendance_buffer.clear()
-
-            for student_id in batch:
-                run_query(
-                    "INSERT INTO attendance (student_id, session_id, timestamp, status) VALUES (?, ?, datetime('now'), ?)",
-                    [student_id, "SESSION1", "Present"]
-                )
-
-        time.sleep(5)
-
-threading.Thread(target=flush_attendance, daemon=True).start()
-
-# ================= CAPTURE =================
-def capture_frames():
-    global latest_frame
-
-    while True:
-        success, frame = cap.read()
-        if success:
-            latest_frame = frame
-        else:
-            time.sleep(0.01)
 
 # ================= RECOGNITION =================
 def recognize_face(face_img):
@@ -114,108 +84,131 @@ def recognize_face(face_img):
             enforce_detection=False
         )
 
+        if not emb:
+            return "NoFace", None
+
         embedding = np.array(emb[0]['embedding'])
         embedding = embedding / np.linalg.norm(embedding)
 
-        min_dist = float('inf')
-        best_name = "Unknown"
+        best_score = float('inf')
         best_id = None
+        best_name = "Unknown"
 
         for i, db_emb in enumerate(DB_EMB):
             dist = np.linalg.norm(embedding - db_emb)
 
-            if dist < min_dist:
-                min_dist = dist
-                best_name = DB_NAMES[i]
+            if dist < best_score:
+                best_score = dist
                 best_id = DB_IDS[i]
+                best_name = DB_NAMES[i]
 
-        print("Distance:", min_dist)
-
-        if min_dist < 0.6:
+        if best_score < 0.75:
             return best_name, best_id
-        elif min_dist < 0.75:
-            return "Uncertain", None
         else:
             return "Unknown", None
 
     except:
         return "Error", None
 
-# ================= PROCESS =================
-def process_faces():
-    global latest_frame, processed_frame
+# ================= CAMERA =================
+@app.route('/start-camera')
+def start_camera():
+    global cap, camera_active
 
-    frame_count = 0
-    confidence_counter = {}
+    cap = cv2.VideoCapture(0)
+
+    if not cap.isOpened():
+        return jsonify({"error": "Camera failed"})
+
+    camera_active = True
+    return jsonify({"status": "started"})
+
+# ================= CAPTURE =================
+def capture_frames():
+    global latest_frame
 
     while True:
-        if latest_frame is None:
-            time.sleep(0.01)
+        if not camera_active or cap is None:
+            time.sleep(0.1)
+            continue
+
+        ret, frame = cap.read()
+        if ret:
+            latest_frame = frame
+
+# ================= PROCESS =================
+def process_faces():
+    global processed_frame
+
+    detector = cv2.CascadeClassifier(
+        cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
+    )
+
+    while True:
+        if not camera_active or latest_frame is None:
+            time.sleep(0.1)
             continue
 
         frame = latest_frame.copy()
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-        faces = face_cascade.detectMultiScale(gray, 1.3, 5)
-
-        frame_count += 1
+        faces = detector.detectMultiScale(gray, 1.3, 5)
 
         for (x, y, w, h) in faces:
-            face_img = frame[y:y+h, x:x+w]
+            face = frame[y:y+h, x:x+w]
 
-            name = "Detecting..."
-            student_id = None
+            if face is None or face.size == 0:
+                continue
 
-            if frame_count % 10 == 0:
-                face_img_resized = cv2.resize(face_img, (160, 160))
-                name, student_id = recognize_face(face_img_resized)
+            face = cv2.resize(face, (160,160))
 
-                print("Recognized:", name, student_id)
+            name, sid = recognize_face(face)
 
-                if student_id:
-                    confidence_counter[student_id] = confidence_counter.get(student_id, 0) + 1
+            if sid and sid not in marked_today:
+                marked_today.add(sid)
+                attendance_buffer.append(sid)
 
-                    if confidence_counter[student_id] >= 3:
-                        if student_id not in marked_today:
-                            print("✅ Attendance Marked:", name)
-
-                            marked_today.add(student_id)
-                            attendance_buffer.append(student_id)
-
-            if name == "Unknown":
-                color = (0,0,255)
-            elif name == "Uncertain":
-                color = (0,165,255)
-            else:
-                color = (0,255,0)
+            color = (0,255,0) if sid else (0,0,255)
 
             cv2.rectangle(frame, (x,y), (x+w,y+h), color, 2)
             cv2.putText(frame, name, (x,y-10),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
 
         processed_frame = frame
-        time.sleep(0.02)
 
 # ================= STREAM =================
 def generate_frames():
-    global processed_frame, latest_frame
-
     while True:
-        frame = processed_frame if processed_frame is not None else latest_frame
-
-        if frame is None:
-            time.sleep(0.01)
-            continue
+        if processed_frame is None:
+            frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        else:
+            frame = processed_frame
 
         ret, buffer = cv2.imencode('.jpg', frame)
-        frame_bytes = buffer.tobytes()
 
         yield (b'--frame\r\n'
-               b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
+               b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
+
+        time.sleep(0.03)
+
+# ================= ATTENDANCE =================
+def flush_attendance():
+    while True:
+        if attendance_buffer:
+            batch = attendance_buffer.copy()
+            attendance_buffer.clear()
+
+            for sid in batch:
+                run_query(
+                    "INSERT OR IGNORE INTO attendance (student_id, session_id, timestamp, status) VALUES (?, ?, datetime('now'), ?)",
+                    [sid, "SESSION1", "Present"]
+                )
+        time.sleep(3)
 
 # ================= THREADS =================
 threading.Thread(target=capture_frames, daemon=True).start()
 threading.Thread(target=process_faces, daemon=True).start()
+threading.Thread(target=flush_attendance, daemon=True).start()
 
 # ================= ROUTES =================
 
@@ -229,35 +222,30 @@ def login():
     password = request.form.get('password')
 
     res = run_query(
-        "SELECT * FROM admins WHERE email = ? AND password = ?",
+        "SELECT * FROM admins WHERE email=? AND password=?",
         [email, password]
     )
 
-    if res.get("success") and res["result"][0]["results"]:
+    if extract(res):
         return redirect(url_for('dashboard'))
-    else:
-        flash("Invalid credentials")
-        return redirect(url_for('home'))
+
+    flash("Invalid login")
+    return redirect('/')
 
 @app.route('/dashboard')
 def dashboard():
-    students = run_query("SELECT * FROM students")["result"][0]["results"]
-    attendance = run_query("SELECT * FROM attendance ORDER BY timestamp DESC")["result"][0]["results"]
-
-    student_map = {s["id"]: s["name"] for s in students}
-
-    for a in attendance:
-        a["name"] = student_map.get(a["student_id"], "Unknown")
+    students = extract(run_query("SELECT * FROM students"))
+    attendance = extract(run_query("SELECT * FROM attendance"))
 
     total = len(students)
-    present_ids = set([x["student_id"] for x in attendance if x["status"] == "Present"])
+    present_ids = set([x["student_id"] for x in attendance])
 
     return render_template(
         "dashboard.html",
         total_students=total,
         present=len(present_ids),
-        absent=total - len(present_ids),
-        recent=attendance[:5]
+        absent=total-len(present_ids),
+        recent=attendance[-5:]
     )
 
 @app.route('/add-student', methods=['GET','POST'])
@@ -265,87 +253,62 @@ def add_student():
     if request.method == 'POST':
         name = request.form.get('name')
         student_class = request.form.get('class')
-        file = request.files['image']
+        file = request.files.get('image')
 
-        upload_folder = "static/uploads"
-        if not os.path.exists(upload_folder):
-            os.makedirs(upload_folder)
+        os.makedirs("static/uploads", exist_ok=True)
 
         filename = str(int(time.time())) + "_" + file.filename
-        upload_path = os.path.join(upload_folder, filename)
-        file.save(upload_path)
+        path = os.path.join("static/uploads", filename)
+        file.save(path)
 
         image_path = f"/static/uploads/{filename}"
 
-        emb = DeepFace.represent(
-            img_path=upload_path,
-            model_name='Facenet',
-            enforce_detection=False
-        )
-
+        emb = DeepFace.represent(path, model_name='Facenet', enforce_detection=False)
         vector = emb[0]['embedding']
-        embedding_json = json.dumps(vector)
 
-        res = run_query(
-            "INSERT INTO students (name, class, image) VALUES (?, ?, ?)",
+        run_query(
+            "INSERT INTO students (name,class,image) VALUES (?,?,?)",
             [name, student_class, image_path]
         )
 
-        student_id = res["result"][0]["meta"]["last_row_id"]
+        res = run_query("SELECT last_insert_rowid() as id")
+        sid = extract(res)[0]["id"]
 
         run_query(
-            "INSERT INTO embeddings (student_id, student_name, embedding) VALUES (?, ?, ?)",
-            [student_id, name, embedding_json]
+            "INSERT INTO embeddings (student_id,student_name,embedding) VALUES (?,?,?)",
+            [sid, name, json.dumps(vector)]
         )
 
         global DB_EMB, DB_IDS, DB_NAMES
         DB_EMB, DB_IDS, DB_NAMES = load_embeddings()
 
-        return redirect(url_for('student_details', student_id=student_id))
+        return redirect('/dashboard')
 
     return render_template("add_student.html")
 
 @app.route('/students')
 def students():
-    students = run_query("SELECT * FROM students")["result"][0]["results"]
-    return render_template("students.html", students=students)
+    data = extract(run_query("SELECT * FROM students"))
+    return render_template("students.html", students=data)
 
 @app.route('/attendance')
 def attendance():
-    records = run_query("SELECT * FROM attendance ORDER BY timestamp DESC")["result"][0]["results"]
-    students = run_query("SELECT * FROM students")["result"][0]["results"]
-
-    student_map = {s["id"]: s["name"] for s in students}
-
-    for r in records:
-        r["name"] = student_map.get(r["student_id"], "Unknown")
-
-    total = len(students)
-    present_ids = set([x["student_id"] for x in records if x["status"] == "Present"])
-
-    return render_template(
-        "attendance.html",
-        records=records,
-        total=total,
-        present=len(present_ids),
-        absent=total - len(present_ids)
-    )
-
-
-@app.route('/system-status')
-def system_status():
-    return jsonify({
-        "camera": cap.isOpened(),
-        "model": True,
-        "detection": latest_frame is not None
-    })
+    data = extract(run_query("SELECT * FROM attendance"))
+    return render_template("attendance.html", attendance=data)
 
 @app.route('/video_feed')
 def video_feed():
     return Response(generate_frames(),
                     mimetype='multipart/x-mixed-replace; boundary=frame')
 
+@app.route('/system-status')
+def system_status():
+    return jsonify({
+        "camera": camera_active,
+        "model": True,
+        "detection": processed_frame is not None
+    })
+
 # ================= RUN =================
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=1232, debug=True)
-
