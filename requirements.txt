@@ -2,10 +2,10 @@ flask
 gunicorn
 opencv-python-headless
 deepface==0.0.93
-tensorflow-cpu
+tensorflow==2.12.0
+keras==2.12.0
 numpy==1.24.3
 pandas
 tqdm
 Pillow
 python-dotenv
-tf-keras
