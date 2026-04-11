@@ -59,7 +59,6 @@ body{
 .sidebar h2{
   margin-bottom:40px;
   color:#00f7ff;
-  letter-spacing:1px;
 }
 
 .sidebar a{
@@ -75,7 +74,6 @@ body{
 .sidebar a:hover{
   background:rgba(0,247,255,0.1);
   color:#00f7ff;
-  box-shadow:0 0 10px #00f7ff33;
 }
 
 /* ===== MAIN ===== */
@@ -84,34 +82,20 @@ body{
   padding:20px;
 }
 
-/* ===== TOPBAR ===== */
 .topbar{
   display:flex;
   justify-content:space-between;
-  align-items:center;
   margin-bottom:25px;
 }
 
-.topbar h2{
-  font-weight:600;
-}
-
-/* ===== CARDS ===== */
+/* ===== CARD ===== */
 .card{
   background:rgba(255,255,255,0.04);
   border-radius:16px;
   padding:20px;
-  backdrop-filter:blur(15px);
   border:1px solid rgba(255,255,255,0.08);
-  transition:0.3s;
 }
 
-.card:hover{
-  transform:translateY(-5px);
-  box-shadow:0 0 20px rgba(0,247,255,0.2);
-}
-
-/* ===== GRID ===== */
 .grid{
   display:grid;
   grid-template-columns:2fr 1fr;
@@ -122,6 +106,17 @@ body{
 .camera img{
   border-radius:12px;
   border:1px solid rgba(255,255,255,0.1);
+}
+
+/* ===== BUTTON ===== */
+button{
+  padding:10px 15px;
+  background:#00f7ff;
+  border:none;
+  border-radius:8px;
+  color:black;
+  cursor:pointer;
+  margin-bottom:10px;
 }
 
 /* ===== STATS ===== */
@@ -141,45 +136,36 @@ body{
 }
 
 /* ===== TABLE ===== */
-.table{
-  margin-top:20px;
-}
-
 table{
   width:100%;
+  margin-top:15px;
   border-collapse:collapse;
 }
 
 th, td{
-  padding:12px;
+  padding:10px;
   border-bottom:1px solid rgba(255,255,255,0.08);
-}
-
-.status{
-  color:#00f7ff;
 }
 </style>
 </head>
 
 <body>
 
-<!-- ===== LOADER ===== -->
+<!-- LOADER -->
 <div id="loader">
   <div class="spinner"></div>
 </div>
 
-<!-- ===== SIDEBAR ===== -->
+<!-- SIDEBAR -->
 <div class="sidebar">
   <h2>AI System</h2>
-  <ul>
-    <li><a href="/dashboard">Dashboard</a></li>
-    <li><a href="/add-student">Add Student</a></li>
-    <li><a href="/students">Students</a></li>
-    <li><a href="/attendance">Attendance</a></li>
-  </ul>
+  <a href="/dashboard">Dashboard</a>
+  <a href="/add-student">Add Student</a>
+  <a href="/students">Students</a>
+  <a href="/attendance">Attendance</a>
 </div>
 
-<!-- ===== MAIN ===== -->
+<!-- MAIN -->
 <div class="main">
 
   <div class="topbar">
@@ -191,16 +177,19 @@ th, td{
 
     <!-- CAMERA -->
     <div class="card camera">
-      <img src="{{ url_for('video_feed') }}" width="640">
+      <button onclick="startCamera()">Start Webcam</button>
+
+      <!-- Dynamic stream -->
+      <img id="videoStream" src="{{ url_for('video_feed') }}" width="640">
     </div>
 
     <!-- STATUS -->
-<div class="card">
-  <h3>System Status</h3>
-  <p id="model">Model: Checking...</p>
-  <p id="camera">Camera: Checking...</p>
-  <p id="detection">Detection: Checking...</p>
-</div>
+    <div class="card">
+      <h3>System Status</h3>
+      <p id="camera">Camera: Checking...</p>
+      <p id="model">Model: Checking...</p>
+      <p id="detection">Detection: Checking...</p>
+    </div>
 
   </div>
 
@@ -212,22 +201,21 @@ th, td{
   </div>
 
   <!-- TABLE -->
-  <div class="card table">
+  <div class="card">
     <h3>Recent Attendance</h3>
+
     <table>
       <tr>
-        <th>Id</th>
+        <th>ID</th>
         <th>Time</th>
         <th>Status</th>
       </tr>
 
       {% for row in recent %}
       <tr>
-        <td>
-	{{ row.student_id }}
-	</td>
+        <td>{{ row.student_id }}</td>
         <td>{{ row.timestamp }}</td>
-        <td class="status">{{ row.status }}</td>
+        <td>{{ row.status }}</td>
       </tr>
       {% endfor %}
 
@@ -236,22 +224,40 @@ th, td{
 
 </div>
 
-<!-- ===== JS ===== -->
+<!-- JS -->
 <script>
+
+// Loader
 window.addEventListener("load", () => {
     const loader = document.getElementById("loader");
-    loader.style.opacity = "0";
-    setTimeout(() => loader.style.display = "none", 300);
+    loader.style.display = "none";
 });
 
-document.querySelectorAll("a").forEach(link => {
-    link.addEventListener("click", () => {
-        const loader = document.getElementById("loader");
-        loader.style.display = "flex";
-        loader.style.opacity = "1";
+// Start Webcam
+function startCamera() {
+
+    navigator.mediaDevices.getUserMedia({ video: true })
+    .then(stream => {
+
+        // Stop temp stream (only permission)
+        stream.getTracks().forEach(track => track.stop());
+
+        fetch('/start-camera')
+        .then(() => {
+
+            // Reload stream (force switch)
+            const img = document.getElementById("videoStream");
+            img.src = "/video_feed?time=" + new Date().getTime();
+
+        });
+
+    })
+    .catch(() => {
+        alert("Camera permission denied ❌");
     });
-});
+}
 
+// System Status
 function updateStatus(){
     fetch("/system-status")
     .then(res => res.json())
@@ -274,10 +280,7 @@ function updateStatus(){
     });
 }
 
-// update every 2 seconds
 setInterval(updateStatus, 2000);
-
-// initial call
 updateStatus();
 
 </script>
